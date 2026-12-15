@@ -745,6 +745,131 @@ int odid_message_process_pack(ODID_UAS_Data *UAS_Data, uint8_t *pack, size_t buf
 int odid_wifi_receive_message_pack_nan_action_frame(ODID_UAS_Data *UAS_Data,
                                                     char *mac, uint8_t *buf, size_t buf_size);
 
+// MAVLink and DJI DroneID functions
+//
+// Additions to the Open Drone ID C Library, not part of upstream
+// opendroneid-core-c. Both decoders convert what they receive to ASTM F3411
+// messages and pass those to decodeOpenDroneID(). Data from MAVLink, from DJI
+// DroneID and from ASTM Remote ID is therefore stored in the same
+// ODID_UAS_Data, after the same range checks.
+
+/*
+ * Ids of the MAVLink messages that carry Open Drone ID data. See
+ * https://mavlink.io/en/services/opendroneid.html
+ * The ids are larger than 255, so these messages only exist in MAVLink 2.
+ */
+#define ODID_MAVLINK_MSG_ID_BASIC_ID       12900
+#define ODID_MAVLINK_MSG_ID_LOCATION       12901
+#define ODID_MAVLINK_MSG_ID_AUTHENTICATION 12902
+#define ODID_MAVLINK_MSG_ID_SELF_ID        12903
+#define ODID_MAVLINK_MSG_ID_SYSTEM         12904
+#define ODID_MAVLINK_MSG_ID_OPERATOR_ID    12905
+#define ODID_MAVLINK_MSG_ID_MESSAGE_PACK   12915
+
+#define ODID_MAVLINK_MAX_PAYLOAD_SIZE 255
+// A MAVLink 2 frame without signature: header (10 bytes), payload, checksum (2 bytes)
+#define ODID_MAVLINK_MAX_FRAME_SIZE (10 + ODID_MAVLINK_MAX_PAYLOAD_SIZE + 2)
+
+/*
+ * Working data of parseMavlinkByte(). Use one structure per MAVLink stream
+ * and initialize it with odid_initMavlinkParser().
+ *
+ * sysId, compId and idOrMac describe the message that parseMavlinkByte()
+ * decoded last. MAVLink has no transmitter MAC address, so these are what
+ * tells one aircraft from another:
+ *  - sysId and compId are the MAVLink system and component that sent the
+ *    message.
+ *  - idOrMac is the id_or_mac field of the message. A receiver that forwards
+ *    the drone ID data of other aircraft fills it with the MAC address or the
+ *    Basic ID of the aircraft the data is from. It is all zeros otherwise.
+ */
+typedef struct ODID_Mavlink_parser {
+    uint8_t buf[ODID_MAVLINK_MAX_FRAME_SIZE]; // Received bytes of the frame in progress
+    uint16_t len;                             // Number of bytes in buf
+    uint8_t sysId;
+    uint8_t compId;
+    uint8_t idOrMac[ODID_ID_SIZE];
+} ODID_Mavlink_parser;
+
+/* odid_initMavlinkParser - prepares the working data of parseMavlinkByte()
+ * @parser: working data of one MAVLink stream
+ */
+void odid_initMavlinkParser(ODID_Mavlink_parser *parser);
+
+/* parseMavlinkByte - searches a MAVLink byte stream for Open Drone ID messages
+ * @parser: working data of this MAVLink stream
+ * @uasData: general drone status information
+ * @data: the next byte of the stream
+ *
+ * Call it for each byte received, e.g. from a UART or from the payload of a
+ * UDP packet. When the byte completes a MAVLink 2 frame that holds one of the
+ * ODID_MAVLINK_MSG_ID_ messages and has a correct checksum, the message is
+ * decoded into @uasData with decodeMavlinkMessage(). All other bytes and
+ * frames are skipped, including MAVLink 1 frames. A signature at the end of
+ * a frame is ignored, not verified.
+ *
+ * Returns the type of the message that was decoded, otherwise
+ * ODID_MESSAGETYPE_INVALID. At most one message is decoded per call.
+ */
+ODID_messagetype_t parseMavlinkByte(ODID_Mavlink_parser *parser, ODID_UAS_Data *uasData,
+                                    uint8_t data);
+
+/* decodeMavlinkMessage - decodes the payload of a MAVLink Open Drone ID message
+ * @uasData: general drone status information
+ * @msgId: id of the MAVLink message, one of ODID_MAVLINK_MSG_ID_
+ * @payload: payload of the message as it was received. MAVLink 2 does not
+ *           transmit the zero bytes at the end of a payload. It is not
+ *           necessary to restore them
+ * @payloadLen: number of bytes in @payload
+ *
+ * For code that already has a MAVLink parser. parseMavlinkByte() calls it.
+ *
+ * As for decodeOpenDroneID(), the Valid flags in @uasData are set for the data
+ * that was decoded and the caller must clear them before, when needed. The
+ * values are stored with the resolution of the ASTM F3411 messages.
+ *
+ * Returns the type of the message that was decoded, otherwise
+ * ODID_MESSAGETYPE_INVALID. A message pack returns ODID_MESSAGETYPE_PACKED.
+ */
+ODID_messagetype_t decodeMavlinkMessage(ODID_UAS_Data *uasData, uint32_t msgId,
+                                        const uint8_t *payload, uint8_t payloadLen);
+
+/* decodeDJIDroneID - decodes a DJI DroneID information element of a Wi-Fi beacon
+ * @uasData: general drone status information
+ * @ie: pointer to a vendor specific information element (element ID 0xDD) of
+ *      a beacon frame, starting at the element ID
+ * @ieLen: number of bytes from @ie to the end of the frame
+ *
+ * DJI aircraft that use Wi-Fi as their radio link broadcast DroneID in a
+ * vendor specific information element with the OUI 26:37:12. Any vendor
+ * specific element can be passed. Elements other than DJI DroneID are
+ * rejected.
+ *
+ * DJI has not published the format. The layout used here is the one of the
+ * Kismet parser (format decoded by Freek van Tienen and Jan Dumon) and of the
+ * receiver of the NDSS 2023 paper "Drone Security and the Mysterious Case of
+ * DJI's DroneID". Only the fields those sources agree on are converted:
+ *  - the serial number: Basic ID, ID type serial number
+ *  - the position of the aircraft: Location. Latitude and longitude only
+ *  - the position of the pilot (the phone running the DJI app, version 2
+ *    records): System, operator location type live GNSS. Without one, the
+ *    home point: System, operator location type takeoff
+ *  - the flight purpose text entered by the pilot: Self ID, cut to
+ *    ODID_STR_SIZE characters
+ * Altitude, height, speed and the state flags are not converted, since their
+ * units and meaning are not established. Those fields of the Location data
+ * keep their values for Invalid, No Value or Unknown.
+ *
+ * As for decodeOpenDroneID(), the Valid flags in @uasData are set for the data
+ * that was decoded and the caller must clear them before, when needed.
+ *
+ * Returns ODID_SUCCESS when @ie is a DJI DroneID element, otherwise ODID_FAIL.
+ * On success the Valid flags tell what the element held. That can be nothing,
+ * e.g. for an aircraft without a position fix and without a readable serial
+ * number.
+ */
+int decodeDJIDroneID(ODID_UAS_Data *uasData, const uint8_t *ie, size_t ieLen);
+
 #ifndef ODID_DISABLE_PRINTF
 void printByteArray(uint8_t *byteArray, uint16_t asize, int spaced);
 void printBasicID_data(ODID_BasicID_data *BasicID);

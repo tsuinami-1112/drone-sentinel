@@ -1475,3 +1475,590 @@ void printOperatorID_data(ODID_OperatorID_data *operatorID)
 
 #endif // ODID_DISABLE_PRINTF
 
+/*
+ * MAVLink and DJI DroneID decoding
+ *
+ * Additions to the Open Drone ID C Library, not part of upstream
+ * opendroneid-core-c. Both decoders convert what they receive to ASTM F3411
+ * messages and pass those to decodeOpenDroneID(). Data from MAVLink, from DJI
+ * DroneID and from ASTM Remote ID is therefore stored in the same
+ * ODID_UAS_Data, after the same range checks.
+ */
+
+// Both MAVLink and DJI DroneID transmit numbers in little endian byte order
+static uint16_t getLe16(const uint8_t *data)
+{
+    return (uint16_t) (data[0] | (data[1] << 8));
+}
+
+static uint32_t getLe32(const uint8_t *data)
+{
+    return (uint32_t) data[0] | ((uint32_t) data[1] << 8) |
+           ((uint32_t) data[2] << 16) | ((uint32_t) data[3] << 24);
+}
+
+static float getLeFloat(const uint8_t *data)
+{
+    uint32_t raw = getLe32(data);
+    float value;
+    memcpy(&value, &raw, sizeof(value));
+    return value;
+}
+
+#define MAV2_STX          0xFD // First byte of a MAVLink 2 frame
+#define MAV2_HEADER_SIZE  10
+#define MAV2_CRC_SIZE     2
+#define MAV2_IFLAG_SIGNED 0x01 // Incompatibility flag: a signature follows the checksum
+
+// The MAVLink messages that are decoded, with the CRC_EXTRA value of their
+// definition and the position of their id_or_mac field in the payload
+static const struct {
+    uint32_t msgId;
+    uint8_t crcExtra;
+    uint8_t idOrMacOffset;
+} mavlinkMessages[] = {
+    { ODID_MAVLINK_MSG_ID_BASIC_ID,       114, 2 },
+    { ODID_MAVLINK_MSG_ID_LOCATION,       254, 32 },
+    { ODID_MAVLINK_MSG_ID_AUTHENTICATION, 140, 6 },
+    { ODID_MAVLINK_MSG_ID_SELF_ID,        249, 2 },
+    { ODID_MAVLINK_MSG_ID_SYSTEM,         77,  30 },
+    { ODID_MAVLINK_MSG_ID_OPERATOR_ID,    49,  2 },
+    { ODID_MAVLINK_MSG_ID_MESSAGE_PACK,   94,  2 },
+};
+
+/**
+* Add one byte to the checksum of a MAVLink frame (CRC-16/MCRF4XX)
+*
+* @param crc  The checksum so far. 0xFFFF at the start
+* @param data The byte to add
+* @return     The new checksum
+*/
+static uint16_t mavlinkCrc(uint16_t crc, uint8_t data)
+{
+    uint8_t tmp = (uint8_t) (data ^ (crc & 0xFF));
+    tmp = (uint8_t) (tmp ^ (tmp << 4));
+    return (uint16_t) ((crc >> 8) ^ (tmp << 8) ^ (tmp << 3) ^ (tmp >> 4));
+}
+
+/**
+* Initialize the working data of parseMavlinkByte()
+*
+* @param parser Working data of one MAVLink stream
+*/
+void odid_initMavlinkParser(ODID_Mavlink_parser *parser)
+{
+    if (!parser)
+        return;
+    memset(parser, 0, sizeof(ODID_Mavlink_parser));
+}
+
+/**
+* Decode the payload of a MAVLink Open Drone ID message
+*
+* The data of the MAVLink message is encoded to the corresponding Open Drone
+* ID message, which is then decoded with decodeOpenDroneID(). A MAVLink message
+* with a value that the Open Drone ID message cannot hold is discarded.
+*
+* MAVLink transmits the fields of a message sorted by the size of their type.
+* The positions in the payload are therefore not in the order of the message
+* definition.
+*
+* The various Valid flags in uasData are set true whenever a message has been
+* decoded and the corresponding data structure has been filled. The caller must
+* clear these flags before calling decodeMavlinkMessage().
+*
+* @param uasData    Structure containing buffers for all message data
+* @param msgId      Id of the MAVLink message
+* @param payload    Payload of the MAVLink message as it was received
+* @param payloadLen Number of bytes in payload
+* @return           The message type: ODID_messagetype_t
+*/
+ODID_messagetype_t decodeMavlinkMessage(ODID_UAS_Data *uasData, uint32_t msgId,
+                                        const uint8_t *payload, uint8_t payloadLen)
+{
+    if (!uasData || !payload)
+        return ODID_MESSAGETYPE_INVALID;
+
+    // MAVLink 2 does not transmit the zero bytes at the end of a payload
+    uint8_t msg[ODID_MAVLINK_MAX_PAYLOAD_SIZE];
+    memset(msg, 0, sizeof(msg));
+    memcpy(msg, payload, payloadLen);
+
+    ODID_Message_encoded encoded;
+
+    switch (msgId)
+    {
+    case ODID_MAVLINK_MSG_ID_BASIC_ID: {
+        // target_system 0, target_component 1, id_or_mac 2, id_type 22,
+        // ua_type 23, uas_id 24
+        ODID_BasicID_data basicId;
+        odid_initBasicIDData(&basicId);
+        basicId.IDType = (ODID_idtype_t) msg[22];
+        basicId.UAType = (ODID_uatype_t) msg[23];
+        memcpy(basicId.UASID, &msg[24], ODID_ID_SIZE);
+        if (encodeBasicIDMessage(&encoded.basicId, &basicId) != ODID_SUCCESS)
+            return ODID_MESSAGETYPE_INVALID;
+        break;
+    }
+    case ODID_MAVLINK_MSG_ID_LOCATION: {
+        // latitude 0, longitude 4, altitude_barometric 8, altitude_geodetic 12,
+        // height 16, timestamp 20, direction 24, speed_horizontal 26,
+        // speed_vertical 28, target_system 30, target_component 31,
+        // id_or_mac 32, status 52, height_reference 53, horizontal_accuracy 54,
+        // vertical_accuracy 55, barometer_accuracy 56, speed_accuracy 57,
+        // timestamp_accuracy 58
+        ODID_Location_data location;
+        odid_initLocationData(&location);
+        location.Latitude = (double) (int32_t) getLe32(&msg[0]) / 1E7;
+        location.Longitude = (double) (int32_t) getLe32(&msg[4]) / 1E7;
+        location.AltitudeBaro = getLeFloat(&msg[8]);
+        location.AltitudeGeo = getLeFloat(&msg[12]);
+        location.Height = getLeFloat(&msg[16]);
+        location.TimeStamp = getLeFloat(&msg[20]);
+        location.Direction = (float) getLe16(&msg[24]) / 100;
+        location.SpeedHorizontal = (float) getLe16(&msg[26]) / 100;
+        location.SpeedVertical = (float) (int16_t) getLe16(&msg[28]) / 100;
+        location.Status = (ODID_status_t) msg[52];
+        location.HeightType = (ODID_Height_reference_t) msg[53];
+        location.HorizAccuracy = (ODID_Horizontal_accuracy_t) msg[54];
+        location.VertAccuracy = (ODID_Vertical_accuracy_t) msg[55];
+        location.BaroAccuracy = (ODID_Vertical_accuracy_t) msg[56];
+        location.SpeedAccuracy = (ODID_Speed_accuracy_t) msg[57];
+        location.TSAccuracy = (ODID_Timestamp_accuracy_t) msg[58];
+        // The range checks of the encoder do not catch NaN
+        if (isnan(location.AltitudeBaro) || isnan(location.AltitudeGeo) ||
+            isnan(location.Height) || isnan(location.TimeStamp))
+            return ODID_MESSAGETYPE_INVALID;
+        if (encodeLocationMessage(&encoded.location, &location) != ODID_SUCCESS)
+            return ODID_MESSAGETYPE_INVALID;
+        break;
+    }
+    case ODID_MAVLINK_MSG_ID_AUTHENTICATION: {
+        // timestamp 0, target_system 4, target_component 5, id_or_mac 6,
+        // authentication_type 26, data_page 27, last_page_index 28, length 29,
+        // authentication_data 30
+        ODID_Auth_data auth;
+        odid_initAuthData(&auth);
+        auth.AuthType = (ODID_authtype_t) msg[26];
+        auth.DataPage = msg[27];
+        if (auth.DataPage == 0) {
+            auth.LastPageIndex = msg[28];
+            auth.Length = msg[29];
+            auth.Timestamp = getLe32(&msg[0]);
+            memcpy(auth.AuthData, &msg[30], ODID_AUTH_PAGE_ZERO_DATA_SIZE);
+        } else {
+            memcpy(auth.AuthData, &msg[30], ODID_AUTH_PAGE_NONZERO_DATA_SIZE);
+        }
+        if (encodeAuthMessage(&encoded.auth, &auth) != ODID_SUCCESS)
+            return ODID_MESSAGETYPE_INVALID;
+        break;
+    }
+    case ODID_MAVLINK_MSG_ID_SELF_ID: {
+        // target_system 0, target_component 1, id_or_mac 2,
+        // description_type 22, description 23
+        ODID_SelfID_data selfId;
+        odid_initSelfIDData(&selfId);
+        selfId.DescType = (ODID_desctype_t) msg[22];
+        memcpy(selfId.Desc, &msg[23], ODID_STR_SIZE);
+        if (encodeSelfIDMessage(&encoded.selfId, &selfId) != ODID_SUCCESS)
+            return ODID_MESSAGETYPE_INVALID;
+        break;
+    }
+    case ODID_MAVLINK_MSG_ID_SYSTEM: {
+        // operator_latitude 0, operator_longitude 4, area_ceiling 8,
+        // area_floor 12, operator_altitude_geo 16, timestamp 20, area_count 24,
+        // area_radius 26, target_system 28, target_component 29, id_or_mac 30,
+        // operator_location_type 50, classification_type 51, category_eu 52,
+        // class_eu 53
+        ODID_System_data system;
+        odid_initSystemData(&system);
+        system.OperatorLatitude = (double) (int32_t) getLe32(&msg[0]) / 1E7;
+        system.OperatorLongitude = (double) (int32_t) getLe32(&msg[4]) / 1E7;
+        system.AreaCeiling = getLeFloat(&msg[8]);
+        system.AreaFloor = getLeFloat(&msg[12]);
+        system.OperatorAltitudeGeo = getLeFloat(&msg[16]);
+        system.Timestamp = getLe32(&msg[20]);
+        system.AreaCount = getLe16(&msg[24]);
+        system.AreaRadius = getLe16(&msg[26]);
+        system.OperatorLocationType = (ODID_operator_location_type_t) msg[50];
+        system.ClassificationType = (ODID_classification_type_t) msg[51];
+        system.CategoryEU = (ODID_category_EU_t) msg[52];
+        system.ClassEU = (ODID_class_EU_t) msg[53];
+        // The range checks of the encoder do not catch NaN
+        if (isnan(system.AreaCeiling) || isnan(system.AreaFloor) ||
+            isnan(system.OperatorAltitudeGeo))
+            return ODID_MESSAGETYPE_INVALID;
+        if (encodeSystemMessage(&encoded.system, &system) != ODID_SUCCESS)
+            return ODID_MESSAGETYPE_INVALID;
+        break;
+    }
+    case ODID_MAVLINK_MSG_ID_OPERATOR_ID: {
+        // target_system 0, target_component 1, id_or_mac 2,
+        // operator_id_type 22, operator_id 23
+        ODID_OperatorID_data operatorId;
+        odid_initOperatorIDData(&operatorId);
+        operatorId.OperatorIdType = (ODID_operatorIdType_t) msg[22];
+        memcpy(operatorId.OperatorId, &msg[23], ODID_ID_SIZE);
+        if (encodeOperatorIDMessage(&encoded.operatorId, &operatorId) != ODID_SUCCESS)
+            return ODID_MESSAGETYPE_INVALID;
+        break;
+    }
+    case ODID_MAVLINK_MSG_ID_MESSAGE_PACK: {
+        // target_system 0, target_component 1, id_or_mac 2,
+        // single_message_size 22, msg_pack_size 23, messages 24
+        // The messages are already encoded Open Drone ID messages
+        ODID_MessagePack_encoded pack;
+        uint8_t packSize = msg[23];
+        if (msg[22] != ODID_MESSAGE_SIZE ||
+            packSize < 1 || packSize > ODID_PACK_MAX_MESSAGES)
+            return ODID_MESSAGETYPE_INVALID;
+        memset(&pack, 0, sizeof(pack));
+        pack.MessageType = ODID_MESSAGETYPE_PACKED;
+        pack.ProtoVersion = ODID_PROTOCOL_VERSION;
+        pack.SingleMessageSize = ODID_MESSAGE_SIZE;
+        pack.MsgPackSize = packSize;
+        memcpy(pack.Messages, &msg[24], (size_t) packSize * ODID_MESSAGE_SIZE);
+        return decodeOpenDroneID(uasData, (uint8_t *) &pack);
+    }
+    default:
+        return ODID_MESSAGETYPE_INVALID;
+    }
+
+    return decodeOpenDroneID(uasData, encoded.rawData);
+}
+
+/**
+* Parse incoming data for detecting MAVLink Open Drone ID messages
+*
+* This function must be called for each byte of data received.
+*
+* When the bytes from subsequent calls form a MAVLink 2 frame with a correct
+* checksum that holds an Open Drone ID message, the message is decoded with
+* decodeMavlinkMessage(). All other data is skipped. This includes MAVLink 1
+* frames, since those cannot hold these messages.
+*
+* A start byte is not proof of a frame. It can be a data byte of another
+* frame. When the bytes that follow a start byte turn out not to be an Open
+* Drone ID frame, the search continues with the byte after that start byte, so
+* that a frame that begins within those bytes is not missed.
+*
+* At most one message is decoded per call. Messages that were held up behind
+* such a start byte are decoded one by one in the calls that follow.
+*
+* @param parser  Working data of this MAVLink stream
+* @param uasData Structure containing buffers for all message data
+* @param data    One byte of data to be parsed
+* @return        The type of message decoded
+*/
+ODID_messagetype_t parseMavlinkByte(ODID_Mavlink_parser *parser, ODID_UAS_Data *uasData,
+                                    uint8_t data)
+{
+    if (!parser || !uasData)
+        return ODID_MESSAGETYPE_INVALID;
+
+    if (parser->len >= sizeof(parser->buf))
+        parser->len = 0;
+    parser->buf[parser->len++] = data;
+
+    for (;;) {
+        uint8_t *buf = parser->buf;
+
+        // A frame begins with the start byte. Remove what is in front of it
+        uint16_t start = 0;
+        while (start < parser->len && buf[start] != MAV2_STX)
+            start++;
+        parser->len = (uint16_t) (parser->len - start);
+        memmove(buf, buf + start, parser->len);
+
+        if (parser->len < MAV2_HEADER_SIZE)
+            break; // Wait for the rest of the header
+
+        // Header: start byte 0, payload length 1, incompatibility flags 2,
+        // compatibility flags 3, sequence 4, system ID 5, component ID 6,
+        // message id 7 (3 bytes)
+        uint8_t payloadLen = buf[1];
+        uint32_t msgId = (uint32_t) buf[7] | ((uint32_t) buf[8] << 8) |
+                         ((uint32_t) buf[9] << 16);
+        uint16_t frameLen = (uint16_t) (MAV2_HEADER_SIZE + payloadLen + MAV2_CRC_SIZE);
+
+        int entry = -1;
+        for (int i = 0; i < (int) (sizeof(mavlinkMessages) / sizeof(mavlinkMessages[0])); i++) {
+            if (mavlinkMessages[i].msgId == msgId)
+                entry = i;
+        }
+
+        int valid = 0;
+        // A frame with an incompatibility flag that is not known must be dropped
+        if (entry >= 0 && (buf[2] & ~MAV2_IFLAG_SIGNED) == 0) {
+            if (parser->len < frameLen)
+                break; // Wait for the rest of the frame
+
+            // The checksum covers the frame without its start byte, followed
+            // by the CRC_EXTRA value of the message
+            uint16_t crc = 0xFFFF;
+            for (int i = 1; i < frameLen - MAV2_CRC_SIZE; i++)
+                crc = mavlinkCrc(crc, buf[i]);
+            crc = mavlinkCrc(crc, mavlinkMessages[entry].crcExtra);
+            valid = (crc == getLe16(&buf[frameLen - MAV2_CRC_SIZE]));
+        }
+
+        if (!valid) {
+            // Not an Open Drone ID frame. Search on behind this start byte
+            parser->len--;
+            memmove(buf, buf + 1, parser->len);
+            continue;
+        }
+
+        ODID_messagetype_t type = decodeMavlinkMessage(uasData, msgId,
+                                                       &buf[MAV2_HEADER_SIZE], payloadLen);
+        if (type != ODID_MESSAGETYPE_INVALID) {
+            parser->sysId = buf[5];
+            parser->compId = buf[6];
+            memset(parser->idOrMac, 0, sizeof(parser->idOrMac));
+            for (int i = 0; i < ODID_ID_SIZE; i++) {
+                int pos = mavlinkMessages[entry].idOrMacOffset + i;
+                if (pos < payloadLen)
+                    parser->idOrMac[i] = buf[MAV2_HEADER_SIZE + pos];
+            }
+        }
+
+        parser->len = (uint16_t) (parser->len - frameLen);
+        memmove(buf, buf + frameLen, parser->len);
+
+        // What is left in buf is examined when the next byte arrives
+        if (type != ODID_MESSAGETYPE_INVALID)
+            return type;
+    }
+
+    return ODID_MESSAGETYPE_INVALID;
+}
+
+#define DJI_IE_HEADER_SIZE        9    // Element ID, length, OUI (3 bytes), vendor type,
+                                       // 2 bytes of unknown use, record type
+#define DJI_RECORD_FLIGHT_INFO    0x10
+#define DJI_RECORD_FLIGHT_PURPOSE 0x11
+#define DJI_SERIAL_SIZE           16
+
+/**
+* Decode a latitude or longitude of DJI DroneID
+*
+* @param LatLon_enc Lat or Lon in units of 1E-7 radians
+* @return           decoded (double) Lat or Lon in degrees
+*/
+static double decodeDJILatLon(int32_t LatLon_enc)
+{
+    return (double) LatLon_enc * (57.29577951308232 / 1E7);
+}
+
+/**
+* Store the serial number of a DJI DroneID record as a Basic ID message
+*
+* A serial number that is empty or not printable text is not stored.
+*
+* @param uasData Structure containing buffers for all message data
+* @param serial  The DJI_SERIAL_SIZE bytes of the serial number
+*/
+static void decodeDJISerial(ODID_UAS_Data *uasData, const uint8_t *serial)
+{
+    ODID_BasicID_data basicId;
+    ODID_Message_encoded encoded;
+
+    odid_initBasicIDData(&basicId);
+    basicId.IDType = ODID_IDTYPE_SERIAL_NUMBER;
+    for (int i = 0; i < DJI_SERIAL_SIZE && serial[i]; i++) {
+        if (serial[i] < 0x20 || serial[i] > 0x7E)
+            return;
+        basicId.UASID[i] = (char) serial[i];
+    }
+
+    if (basicId.UASID[0] &&
+        encodeBasicIDMessage(&encoded.basicId, &basicId) == ODID_SUCCESS)
+        decodeOpenDroneID(uasData, encoded.rawData);
+}
+
+/**
+* Store a position of a DJI DroneID record as the operator location of a
+* System message
+*
+* @param uasData Structure containing buffers for all message data
+* @param lat     Latitude in units of 1E-7 radians
+* @param lon     Longitude in units of 1E-7 radians
+* @param type    What the position is
+* @return        ODID_SUCCESS or ODID_FAIL. Lat and Lon 0 is not a position
+*/
+static int decodeDJIOperatorLocation(ODID_UAS_Data *uasData, int32_t lat, int32_t lon,
+                                     ODID_operator_location_type_t type)
+{
+    ODID_System_data system;
+    ODID_Message_encoded encoded;
+
+    if (lat == 0 && lon == 0)
+        return ODID_FAIL;
+
+    odid_initSystemData(&system);
+    system.OperatorLocationType = type;
+    system.OperatorLatitude = decodeDJILatLon(lat);
+    system.OperatorLongitude = decodeDJILatLon(lon);
+
+    if (encodeSystemMessage(&encoded.system, &system) != ODID_SUCCESS ||
+        decodeOpenDroneID(uasData, encoded.rawData) != ODID_MESSAGETYPE_SYSTEM)
+        return ODID_FAIL;
+    return ODID_SUCCESS;
+}
+
+/**
+* Decode the flight info record of DJI DroneID
+*
+* The record starts the same way in all versions:
+*   0  version (1 byte)
+*   1  sequence number (2 bytes)
+*   3  state flags (2 bytes)
+*   5  serial number (16 bytes)
+*  21  longitude (4 bytes)
+*  25  latitude (4 bytes)
+*  29  altitude, height, velocity north, east and up (2 bytes each)
+* Version 1 continues with:
+*  39  pitch, roll, yaw (2 bytes each)
+*  45  home longitude (4 bytes)
+*  49  home latitude (4 bytes)
+*  53  product type (1 byte), UUID length (1 byte), UUID (20 bytes)
+* Version 2 continues with:
+*  39  yaw (2 bytes)
+*  41  time (8 bytes)
+*  49  pilot latitude (4 bytes)
+*  53  pilot longitude (4 bytes)
+*  57  home longitude (4 bytes)
+*  61  home latitude (4 bytes)
+*  65  product type (1 byte), UUID length (1 byte), UUID (20 bytes)
+* A record of another version is decoded up to the latitude.
+*
+* @param uasData Structure containing buffers for all message data
+* @param record  The record, starting with its version byte
+* @param len     Number of bytes in record
+* @return        ODID_SUCCESS or ODID_FAIL;
+*/
+static int decodeDJIFlightInfo(ODID_UAS_Data *uasData, const uint8_t *record, size_t len)
+{
+    // The part up to the latitude is the same in all versions
+    if (len < 29)
+        return ODID_FAIL;
+
+    decodeDJISerial(uasData, &record[5]);
+
+    int32_t lon = (int32_t) getLe32(&record[21]);
+    int32_t lat = (int32_t) getLe32(&record[25]);
+    if (lat != 0 || lon != 0) {
+        ODID_Location_data location;
+        ODID_Message_encoded encoded;
+
+        odid_initLocationData(&location);
+        location.Latitude = decodeDJILatLon(lat);
+        location.Longitude = decodeDJILatLon(lon);
+        location.TimeStamp = INV_TIMESTAMP;
+        if (encodeLocationMessage(&encoded.location, &location) == ODID_SUCCESS)
+            decodeOpenDroneID(uasData, encoded.rawData);
+    }
+
+    uint8_t version = record[0];
+    if (version == 1 && len >= 53) {
+        decodeDJIOperatorLocation(uasData, (int32_t) getLe32(&record[49]),
+                                  (int32_t) getLe32(&record[45]),
+                                  ODID_OPERATOR_LOCATION_TYPE_TAKEOFF);
+    } else if (version == 2 && len >= 65) {
+        if (decodeDJIOperatorLocation(uasData, (int32_t) getLe32(&record[49]),
+                                      (int32_t) getLe32(&record[53]),
+                                      ODID_OPERATOR_LOCATION_TYPE_LIVE_GNSS) != ODID_SUCCESS)
+            decodeDJIOperatorLocation(uasData, (int32_t) getLe32(&record[61]),
+                                      (int32_t) getLe32(&record[57]),
+                                      ODID_OPERATOR_LOCATION_TYPE_TAKEOFF);
+    }
+
+    return ODID_SUCCESS;
+}
+
+/**
+* Decode the flight purpose record of DJI DroneID
+*
+*   0   serial number (16 bytes)
+*  16   length of the drone ID (1 byte)
+*  17   drone ID entered by the pilot (10 bytes)
+*  27   length of the flight purpose (1 byte)
+*  28   flight purpose entered by the pilot (up to 100 bytes)
+*
+* @param uasData Structure containing buffers for all message data
+* @param record  The record, starting with the serial number
+* @param len     Number of bytes in record
+* @return        ODID_SUCCESS or ODID_FAIL;
+*/
+static int decodeDJIFlightPurpose(ODID_UAS_Data *uasData, const uint8_t *record, size_t len)
+{
+    ODID_SelfID_data selfId;
+    ODID_Message_encoded encoded;
+
+    if (len < 28)
+        return ODID_FAIL;
+
+    decodeDJISerial(uasData, record);
+
+    // The text can be shorter than its length field says
+    size_t purposeLen = record[27];
+    if (purposeLen > len - 28)
+        purposeLen = len - 28;
+    if (purposeLen > ODID_STR_SIZE)
+        purposeLen = ODID_STR_SIZE;
+
+    odid_initSelfIDData(&selfId);
+    selfId.DescType = ODID_DESC_TYPE_TEXT;
+    memcpy(selfId.Desc, &record[28], purposeLen);
+
+    if (selfId.Desc[0] &&
+        encodeSelfIDMessage(&encoded.selfId, &selfId) == ODID_SUCCESS)
+        decodeOpenDroneID(uasData, encoded.rawData);
+
+    return ODID_SUCCESS;
+}
+
+/**
+* Decode a DJI DroneID information element of a Wi-Fi beacon frame
+*
+* The data of the element is encoded to the corresponding Open Drone ID
+* messages, which are then decoded with decodeOpenDroneID(). See the
+* description in opendroneid.h for the fields that are converted.
+*
+* The various Valid flags in uasData are set true whenever a message has been
+* decoded and the corresponding data structure has been filled. The caller must
+* clear these flags before calling decodeDJIDroneID().
+*
+* @param uasData Structure containing buffers for all message data
+* @param ie      Pointer to a vendor specific information element, starting at
+*                the element ID
+* @param ieLen   Number of bytes from ie to the end of the frame
+* @return        ODID_SUCCESS or ODID_FAIL;
+*/
+int decodeDJIDroneID(ODID_UAS_Data *uasData, const uint8_t *ie, size_t ieLen)
+{
+    static const uint8_t djiOui[3] = { 0x26, 0x37, 0x12 };
+
+    if (!uasData || !ie || ieLen < DJI_IE_HEADER_SIZE)
+        return ODID_FAIL;
+
+    // Element ID 0, length of what follows 1, OUI 2, vendor type 5,
+    // 2 bytes of unknown use 6, record type 8, record 9
+    size_t end = (size_t) ie[1] + 2;
+    if (ie[0] != 0xDD || end < DJI_IE_HEADER_SIZE || end > ieLen ||
+        memcmp(&ie[2], djiOui, sizeof(djiOui)) != 0)
+        return ODID_FAIL;
+
+    const uint8_t *record = &ie[DJI_IE_HEADER_SIZE];
+    size_t recordLen = end - DJI_IE_HEADER_SIZE;
+
+    switch (ie[8])
+    {
+    case DJI_RECORD_FLIGHT_INFO:
+        return decodeDJIFlightInfo(uasData, record, recordLen);
+    case DJI_RECORD_FLIGHT_PURPOSE:
+        return decodeDJIFlightPurpose(uasData, record, recordLen);
+    default:
+        return ODID_FAIL;
+    }
+}
