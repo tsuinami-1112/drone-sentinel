@@ -712,7 +712,7 @@ More (web UI, tile caching, vector layers) in the
 <details>
 <summary>Expand</summary>
 
-MIT.
+lmao
 
 </details>
 
